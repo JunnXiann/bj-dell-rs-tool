@@ -240,7 +240,11 @@ def repair_mid_repeats_v2(segments, base, cmp, base_key='base', cmp_key='cmp', m
     Preserves and updates i1, i2, j1, j2 for each segment.
     """
     i = 0
+    max_iter, n_iter = 10 * len(segments) + 100, 0  # 防止回退重比时死循环
     while i <= len(segments) - 3:
+        n_iter += 1
+        if n_iter > max_iter:
+            break
         a, b, c = segments[i], segments[i+1], segments[i+2]
         if (not a.get('is_same') and b.get('is_same') and not c.get('is_same')):
             lendiff_a = len(a.get(base_key, '')) - len(a.get(cmp_key, ''))
@@ -252,7 +256,8 @@ def repair_mid_repeats_v2(segments, base, cmp, base_key='base', cmp_key='cmp', m
                         merged_cmp = b[cmp_key] + c[cmp_key] + d[cmp_key]
                         merged_base = a[base_key] + b[base_key] + c[base_key]
                         idx2 = fuzzy_find(merged_base, merged_cmp)
-                        idx = idx2 if idx2 != -1 else -1 # 21/1/2026 changed from idx = 0 if idx2 != -1 else -1
+                        # idx2是merged_base(a+b+c)中的位置，只有落在a之内才能用来切分a
+                        idx = idx2 if 0 <= idx2 < len(a[base_key]) else -1 # 21/1/2026 changed from idx = 0 if idx2 != -1 else -1
                     else:
                         idx = -1
                 if idx != -1:
@@ -264,7 +269,7 @@ def repair_mid_repeats_v2(segments, base, cmp, base_key='base', cmp_key='cmp', m
                     # Calculate split positions in base and cmp
                     a_i1, _, a_j1, _ = a['i1'], a['i2'], a['j1'], a['j2']
                     base_list = [a[base_key][:idx], a[base_key][idx:idx + len(same_txt)], a[base_key][idx + len(same_txt):] + b[base_key] + c[base_key]]
-                    cmp_list = [a[cmp_key], b[base_key], c[cmp_key]] # 22/1/2026 cmp_list = [a[cmp_key][:idx], b[base_key], c[cmp_key]]
+                    cmp_list = [a[cmp_key], b[cmp_key], c[cmp_key]] # 22/1/2026 cmp_list = [a[cmp_key][:idx], b[base_key], c[cmp_key]]
 
                     same_txt_rediff = get_segments_by_csm(base_list[1], cmp_list[1], base_key, cmp_key)
                     leftover_rediff = get_segments_by_csm(base_list[2], cmp_list[2], base_key, cmp_key)
@@ -423,6 +428,174 @@ def diff_v2(base, cmp, is_base=None, is_cmp=None, restore=True, normalize=True, 
         seg.update({'no': i + 1, 'range': [seg['i1'], seg['i2']], 'len_diff': len(seg[base_key]) - len(seg[cmp_key])})
         for k in ['i1', 'i2', 'j1', 'j2']:
             seg.pop(k, 0)
+
+    return segments
+
+
+def _unique_kgrams(txt, k):
+    """ 返回 {k-gram: 位置}，出现多次的k-gram位置为-1"""
+    pos = {}
+    for i in range(len(txt) - k + 1):
+        g = txt[i:i + k]
+        pos[g] = -1 if g in pos else i
+    return pos
+
+
+def _lis(seq):
+    """ 最长严格递增子序列，返回seq中的下标"""
+    import bisect
+    tails, tails_idx, prev = [], [], [-1] * len(seq)
+    for i, x in enumerate(seq):
+        p = bisect.bisect_left(tails, x)
+        if p == len(tails):
+            tails.append(x)
+            tails_idx.append(i)
+        else:
+            tails[p], tails_idx[p] = x, i
+        prev[i] = tails_idx[p - 1] if p else -1
+    res, i = [], (tails_idx[-1] if tails_idx else -1)
+    while i != -1:
+        res.append(i)
+        i = prev[i]
+    return res[::-1]
+
+
+def _anchor_runs(base, cmp, k):
+    """ 锚点：在base和cmp中均只出现一次的k-gram，取位置单调递增的最长链，并把同一对角线上相连的锚点合并成run
+        返回 [[base起, base止, cmp起, cmp止], ...]
+    """
+    ub, uc = _unique_kgrams(base, k), _unique_kgrams(cmp, k)
+    matches = sorted((pb, uc[g]) for g, pb in ub.items() if pb >= 0 and uc.get(g, -1) >= 0)
+    runs = []
+    for idx in _lis([m[1] for m in matches]):
+        pb, pc = matches[idx]
+        if runs:
+            r = runs[-1]
+            if pb - r[0] == pc - r[2] and pb <= r[1]:  # 同一对角线且相连，延长
+                r[1] = pb + k
+                r[3] = pc + k
+                continue
+            if pb < r[1] or pc < r[3]:  # 与前一个run交叉重叠，舍弃
+                continue
+        runs.append([pb, pb + k, pc, pc + k])
+    return runs
+
+
+def _align(base, cmp, ops, ob=0, oc=0, k=12, align='lcs', depth=0, max_depth=16):
+    """ 递归对齐：先找锚点，锚点之间的空隙再递归(局部唯一的k-gram)，找不到锚点时用最小编辑距离对齐
+        ops追加 (is_same, i1, i2, j1, j2)
+    """
+    if not base or not cmp:
+        if base or cmp:
+            ops.append((False, ob, ob + len(base), oc, oc + len(cmp)))
+        return
+    if base == cmp:
+        ops.append((True, ob, ob + len(base), oc, oc + len(cmp)))
+        return
+    runs = _anchor_runs(base, cmp, k) if depth < max_depth and min(len(base), len(cmp)) >= k else []
+    if not runs:
+        from rapidfuzz.distance import Indel, Levenshtein
+        engine = Levenshtein if align == 'levenshtein' else Indel
+        for op in engine.opcodes(base, cmp):
+            ops.append((op.tag == 'equal', ob + op.src_start, ob + op.src_end, oc + op.dest_start, oc + op.dest_end))
+        return
+    pb, pc = 0, 0
+    for bs, be, cs, ce in runs:
+        _align(base[pb:bs], cmp[pc:cs], ops, ob + pb, oc + pc, k, align, depth + 1, max_depth)
+        ops.append((True, ob + bs, ob + be, oc + cs, oc + ce))
+        pb, pc = be, ce
+    _align(base[pb:], cmp[pc:], ops, ob + pb, oc + pc, k, align, depth + 1, max_depth)
+
+
+def _merge_same_kind(segments, base_key, cmp_key):
+    res = []
+    for seg in segments:
+        if res and res[-1]['is_same'] == seg['is_same']:
+            pre = res[-1]
+            pre[base_key] += seg[base_key]
+            pre[cmp_key] += seg[cmp_key]
+            pre['i2'], pre['j2'] = seg['i2'], seg['j2']
+        else:
+            res.append(seg)
+    return res
+
+
+def _absorb_tiny_equals(segments, base_key, cmp_key, max_eq=3, min_edit=10):
+    """ 两个大异文之间夹着的极短同文(如单字「若」)，并入异文"""
+    size = lambda s: max(len(s[base_key]), len(s[cmp_key]))
+    changed = True
+    while changed:
+        changed = False
+        for i in range(1, len(segments) - 1):
+            pre, seg, nxt = segments[i - 1], segments[i], segments[i + 1]
+            if seg['is_same'] and len(seg[base_key]) <= max_eq and not pre['is_same'] and not nxt['is_same'] \
+                    and size(pre) >= min_edit and size(nxt) >= min_edit:
+                seg['is_same'] = False
+                segments = _merge_same_kind(segments, base_key, cmp_key)
+                changed = True
+                break
+    return segments
+
+
+def diff_v3(base, cmp, is_base=None, is_cmp=None, restore=True, normalize=True, reset_same=None,
+            base_key='base', cmp_key='cmp', k=12, align='lcs', calibrate=False,
+            max_eq=3, min_edit=10, repair=False):
+    """ 锚点比对(针对重文段落)，输出格式与diff_v2相同
+        1. 锚点：两边各只出现一次的k-gram，取单调最长链。重文段落中的k-gram不唯一，不会成为锚点；
+           段落间不同的词(眼/耳/鼻…)形成唯一k-gram，把每段钉在正确位置
+        2. 锚点之间的空隙递归找局部锚点，最后用最小编辑对齐(align='lcs'为最长公共子序列，'levenshtein'为编辑距离)
+        3. 清理：大异文之间≤max_eq字的同文并入异文
+        calibrate: 单字对单字的异文，若为异体(is_family)或reset_same为真，则视为同文
+        repair: 是否再执行repair_mid_repeats_v2
+    """
+    base0, cmp0 = base, cmp
+    if is_base:
+        base = ''.join([t for t in base if is_base(t)])
+    if is_cmp:
+        cmp = ''.join([t for t in cmp if is_cmp(t)])
+    if normalize:
+        base = vt_normalize(base)
+        cmp = vt_normalize(cmp)
+
+    # 1. 对齐
+    ops = []
+    _align(base, cmp, ops, k=k, align=align)
+    segments = []
+    for is_same, i1, i2, j1, j2 in ops:
+        if i1 == i2 and j1 == j2:
+            continue
+        seg = {'i1': i1, 'i2': i2, 'j1': j1, 'j2': j2, 'is_same': is_same,
+               base_key: base[i1:i2], cmp_key: cmp[j1:j2]}
+        segments.append(seg)
+    segments = _merge_same_kind(segments, base_key, cmp_key)
+
+    # 2. 清理与校准
+    segments = _absorb_tiny_equals(segments, base_key, cmp_key, max_eq=max_eq, min_edit=min_edit)
+    if calibrate:
+        for seg in segments:
+            if not seg['is_same'] and len(seg[base_key]) == 1 and len(seg[cmp_key]) == 1:
+                seg['is_same'] = (normalize and is_family(seg[base_key], seg[cmp_key])) or \
+                                 bool(reset_same and reset_same(seg[base_key], seg[cmp_key]))
+        segments = _merge_same_kind(segments, base_key, cmp_key)
+    if repair:
+        segments = repair_mid_repeats_v2(segments, base, cmp, base_key=base_key, cmp_key=cmp_key)
+
+    # 3. 恢复原文
+    if restore and is_base:
+        start = 0
+        for seg in segments:
+            seg[f'{base_key}0'] = get_txt(base0, is_base, seg['i2'] - seg['i1'], start)
+            start += len(seg[f'{base_key}0'])
+    if restore and is_cmp:
+        start = 0
+        for seg in segments:
+            seg[f'{cmp_key}0'] = get_txt(cmp0, is_cmp, seg['j2'] - seg['j1'], start)
+            start += len(seg[f'{cmp_key}0'])
+    # 4. 补充其他信息
+    for i, seg in enumerate(segments):
+        seg.update({'no': i + 1, 'range': [seg['i1'], seg['i2']], 'len_diff': len(seg[base_key]) - len(seg[cmp_key])})
+        for key in ['i1', 'i2', 'j1', 'j2']:
+            seg.pop(key, 0)
 
     return segments
 

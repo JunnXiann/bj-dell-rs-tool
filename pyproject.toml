@@ -9,6 +9,7 @@ dependencies = [
     "pandas>=2.3.2",
     "pymongo>=4.15.0",
     "pyyaml>=6.0.3",
+    "rapidfuzz>=3.14.6",
     "xlsxwriter>=3.2.9",
 ]
 
