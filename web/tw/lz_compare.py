@@ -106,8 +106,8 @@ def to_int(v):
 
 
 def load_yb_reels(xlsx):
-    df = pd.read_excel(xlsx, 'YB卷数据', dtype=str)
-    df = df[df['卷编码'].notna()]
+    df = pd.read_excel(xlsx, 'YB卷数据', dtype=str).fillna('')  # 空单元格读出为NaN(float)，统一为''
+    df = df[df['卷编码'].str.strip() != '']
     return {r['卷编码'].strip(): r for r in df.to_dict('records')}
 
 
@@ -215,6 +215,9 @@ def get_yb_reel(ctx, reel_code):
     row = ctx.yb.get(reel_code)
     if row is None:
         return None, f'YB卷目中未找到{reel_code}'
+    if (row.get('类型') or '').strip() == '空卷':
+        note = (row.get('备注') or '').strip()
+        return None, f'{reel_code}为空卷' + (f'({note})' if note else '')
     s, e = (row.get('起始页') or '').strip(), (row.get('终止页') or '').strip()
     if not s or not e:
         return None, f'YB卷目中{reel_code}缺起止页'
@@ -429,7 +432,7 @@ def check_target(target):
 # ---------------------------------------------------------------- 三组任务
 
 def master_sheet(ctx, sheet):
-    return pd.read_excel(ctx.master_xlsx, sheet, dtype=str).to_dict('records')
+    return pd.read_excel(ctx.master_xlsx, sheet, dtype=str).fillna('').to_dict('records')
 
 
 def run_lz0001(target='YB', only=None, force=False, ctx=None, **kw):
