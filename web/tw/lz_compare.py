@@ -48,7 +48,7 @@ MASTER_XLSX = osp.join(DATA_DIR, '乾隆藏vs径山藏vs永乐北藏.xlsx')
 YB_XLSX = osp.join(DATA_DIR, '20260320_永乐北藏卷目.xlsx')
 VARIANTS = osp.join(osp.dirname(osp.abspath(__file__)), 'variants.txt')
 
-SUFFIX_PAT = re.compile(r'_\d+[a-z]\d+$')  # 如 _001x1、_040z1，非正文卷
+SUFFIX_PAT = re.compile(r'_\d+[a-z]+\d+$')  # 如 _001x1、_040z1、_009az1，非正文卷（_009a等仍为正文卷）
 EXCEL_CELL_MAX = 32000
 GROUPS = {'lz0001': '1_LZ0001分卷', 'sutras': '2_全经', 'special': '3_特殊卷'}
 
