@@ -13,7 +13,7 @@ sys.path.append(path.dirname(path.dirname(path.dirname(path.abspath(__file__))))
 import helper as hlp
 from util.diff import diff
 from util.uni2std import normalize
-from web.tw.page import get_base_txt, apply_txt2char, apply_txt2missingchars, apply_PH_txt2char
+from web.tw.page import get_base_txt, get_page_txt, apply_txt2char, apply_txt2missingchars, apply_PH_txt2char
 from web.tw.esearch import find_match, check_segments_v3, find_reel_txt
 from util.punc import trim_punc, transfer_cmp_punc_to_base, trim_cbeta_whitespace, PUNC_STR
 from util.find_match import find_best_match
@@ -452,9 +452,23 @@ def batch_apply_match_txt(source='PH'):
                 print(f"Error reading font file: {e}")
 
 
+PH_BRACKETS = '（）〔〕「」『』'
+
+
+def is_PH_bracket_fix(old, new):
+    """ 新旧cmp_txt的差别是否只在括号：如“是”->“是〕”、“餘”->“〔餘”、“（”->“（子）”、“一”->“「”"""
+    if not old or not new or old == new or not any(t in PH_BRACKETS for t in new):  # new为空：适配不涉及的字框(如已删除的)
+        return False
+    strip = lambda t: ''.join(x for x in t if x not in PH_BRACKETS)
+    return strip(old) == strip(new) or not strip(old) or not strip(new)
+
+
 def batch_apply_PH_match_txt(source='PH', db_name='tw-prod-readonly', flag3=None, commit=False, names=None):
-    """ 用apply_PH_txt2char重新适配PH页的cmp_txt。只有cmp_txt有变化的页才写库，并打上flag3(默认今天YYYYMMDD001)，
-        便于在平台按flag3筛出这些页人工检查。每个变化的字框写一行到log/<source>_apply_changed-<时间>.csv。
+    """ 用apply_PH_txt2char重新适配PH页的cmp_txt，只更新括号的差异(OCR漏识的括号)，其它字框保持原cmp_txt不变，
+        以免改动校对过的比对文本。
+        - 基准文本用ocr_txt(与第一次适配一致)，不用校对后的txt，否则对不齐的段落会和第一次分得不同
+        - 之前没有cmp_txt的页跳过；原cmp_txt为空的字框不改
+        - 有括号更新的页写库并打上flag3(默认今天YYYYMMDD001)；每个更新的字框写一行到log/<source>_apply_changed-<时间>.csv
         commit为False时只出csv不写库；写库需把db_name换成有写权限的库
         python web/tw/match.py --func=batch_apply_PH_match_txt [--names='["PH_6_411"]'] [--commit=True] [--db_name=...]
     """
@@ -465,37 +479,58 @@ def batch_apply_PH_match_txt(source='PH', db_name='tw-prod-readonly', flag3=None
     names = sorted(names, key=lambda x: [int(y) for y in x.split('_') if y.isdigit()])
     now = datetime.now().strftime('%Y%m%d-%H%M%S')
     out_path = path.join(hlp.BASE_DIR, 'log', f'{source.lower()}_apply_changed-{now}.csv')
-    n_changed = n_failed = 0
+    n_changed = n_failed = n_skipped = 0
     with open(out_path, 'w', encoding='utf-8', newline='') as fw:
         writer = csv.writer(fw)
         writer.writerow(['page_name', 'cid', 'char_id', 'ocr_txt', 'txt', 'old_cmp_txt', 'new_cmp_txt', 'old_flag3', 'link'])
-        for k in range(0, len(names), 10):
-            pages = list(db_work.page.find({'name': {'$in': names[k:k + 10]}}))
+        # 只出csv时只取用到的字段，快很多；写库时必须取整页，否则会用不完整的chars覆盖库里的数据
+        fields = None if commit else {f: 1 for f in [
+            'name', 'flag3', 'match.match_txt', 'columns.column_id', 'columns.is_center', 'columns.deleted',
+            'chars.char_id', 'chars.cid', 'chars.block_no', 'chars.column_no', 'chars.deleted', 'chars.added',
+            'chars.ocr_txt', 'chars.ocr_col', 'chars.txt', 'chars.cmp_txt']}
+        step = 10 if commit else 50
+        for k in range(0, len(names), step):
+            pages = list(db_work.page.find({'name': {'$in': names[k:k + step]}}, fields))
             for page in pages:
-                base_txt = get_base_txt(db_work, page).replace('\n', '')
                 match_txt = hlp.prop(page, 'match.match_txt')
-                if not base_txt or not match_txt:
+                chars = page.get('chars') or []
+                old = [ch.get('cmp_txt') for ch in chars]
+                if not match_txt or not any(old):  # 之前没有适配过cmp_txt的页(如匹配状态2的页)不处理
+                    n_skipped += 1
                     continue
-                old = [ch.get('cmp_txt') for ch in page.get('chars', [])]
-                for ch in page.get('chars', []):
+                base_txt = get_page_txt(page, 'ocr_txt', '', True, 2, '■', '※')
+                for ch in chars:
                     ch.pop('cmp_txt', 0)
                 if not apply_PH_txt2char(page, base_txt, match_txt, 'cmp_txt', False):
                     n_failed += 1
                     logging.info('[e1]%s failed' % page['name'])
+                    for ch, o in zip(chars, old):  # 还原
+                        if o is not None:
+                            ch['cmp_txt'] = o
                     continue
-                diffs = [(ch, o) for ch, o in zip(page['chars'], old) if ch.get('cmp_txt') != o]
-                if not diffs:
+                fixed = []
+                for ch, o in zip(chars, old):
+                    new = ch.get('cmp_txt')
+                    if is_PH_bracket_fix(o, new):
+                        fixed.append((ch, o))
+                    elif o is None:
+                        ch.pop('cmp_txt', 0)
+                    else:
+                        ch['cmp_txt'] = o
+                if not fixed:
                     continue
                 n_changed += 1
-                for ch, o in diffs:
+                for ch, o in fixed:
                     writer.writerow([page['name'], ch.get('cid', ''), ch.get('char_id', ''), ch.get('ocr_txt', ''), ch.get('txt', ''),
-                                     o if o is not None else '', ch.get('cmp_txt', ''), page.get('flag3', ''),
+                                     o, ch.get('cmp_txt', ''), page.get('flag3', ''),
                                      f'https://work.tripitakas.net/page/{page["name"]}?cid={ch.get("cid", "")}'])
-                logging.info('%s, %s boxes changed' % (page['name'], len(diffs)))
+                logging.info('%s, %s bracket fixes' % (page['name'], len(fixed)))
                 if commit:
-                    db_work.page.update_one({'name': page['name']}, {'$set': {'chars': page['chars'], 'flag3': flag3}})
-            print('%s/%s pages, %s changed, %s failed' % (min(k + 10, len(names)), len(names), n_changed, n_failed))
-    logging.info('done: %s pages changed (flag3=%s, commit=%s), %s failed, csv: %s' % (n_changed, flag3, commit, n_failed, out_path))
+                    db_work.page.update_one({'name': page['name']}, {'$set': {'chars': chars, 'flag3': flag3}})
+            print('%s/%s pages, %s changed, %s failed, %s skipped (no match_txt or cmp_txt before)' % (
+                min(k + step, len(names)), len(names), n_changed, n_failed, n_skipped), flush=True)
+    logging.info('done: %s pages changed (flag3=%s, commit=%s), %s failed, %s skipped, csv: %s' % (
+        n_changed, flag3, commit, n_failed, n_skipped, out_path))
     return out_path
 
 

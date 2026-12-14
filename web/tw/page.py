@@ -259,10 +259,10 @@ def apply_PH_txt2char(page, base_txt, cmp_txt, field='cmp_txt', cut_long=False):
     cen_column_ids = [c.get('column_id') for c in
                       page.get('columns', []) if
                       c.get('is_center') and not c.get('deleted')]
-    chars = [ch for ch in page.get('chars') if not ch.get('deleted') and not ch.get('added') and ch['char_id'].rsplit('c', 1)[0]
+    # 与get_base_txt一致，包括新增(added)的字框，否则有新增字框的页长度对不上
+    chars = [ch for ch in page.get('chars') if not ch.get('deleted') and ch['char_id'].rsplit('c', 1)[0]
              not in cen_column_ids]
-    # chars = [c for c in page.get('chars') or [] if not c.get('deleted')]
-    
+
     if len(base_txt) != len(chars):
         return False
     # 文本比对
