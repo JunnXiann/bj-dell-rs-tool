@@ -270,27 +270,41 @@ def apply_PH_txt2char(page, base_txt, cmp_txt, field='cmp_txt', cut_long=False):
     for seg in segments:
         seg['base'] = seg['base0']
         seg['cmp'] = seg['cmp0']
+        seg['pre'] = ''
 
-    for i, seg in enumerate(segments):
-        if i and not seg.get('base'):  # 如果base为空，则将cmp合并至前一个seg
-            segments[i - 1]['cmp'] += seg['cmp']
+    # 如果base为空，则将cmp合并至前一个seg。与apply_txt2char不同的是：
+    # 末尾的开括号贴到后一个seg的第一个字框前（OCR把“（庚）”识别为“庚”时，“（”属于庚而不是前一个字），页首的也贴到后一个seg
+    merged, pending = [], ''
+    for seg in segments:
+        if seg['base']:
+            seg['pre'], pending = pending, ''
+            merged.append(seg)
+            continue
+        back = seg['cmp'].rstrip(PH_OPEN_BRACKETS)
+        if merged:
+            merged[-1]['cmp'] += back
+            pending += seg['cmp'][len(back):]
+        else:
+            pending += seg['cmp']
+    if pending and merged:
+        merged[-1]['cmp'] += pending
     # 进行适配
     start = 0
-    for seg in segments:
-        if not seg.get('base'):
-            continue
+    for seg in merged:
         len_b, len_c = len(seg['base']), len(seg['cmp'])
         for i in range(len_b):
-            # Check the current value safely
-            current_char_data = chars[start + i]
-            if current_char_data.get(field, '') in '（ ）〔〕「」『』':
-                if i < len_c:
-                    current_char_data[field] = seg['cmp'][i]
-                else:
-                    # Optional: handle cases where base has a bracket but match text is shorter
-                    current_char_data[field] = '■' 
+            if i < len_c:
+                chars[start + i][field] = seg['cmp'][i]
+            else:
+                chars[start + i][field] = '■'  # 缺省值
+        if len_c > len_b and not cut_long:
+            chars[start + len_b - 1][field] += seg['cmp'][len_b:]
+        chars[start][field] = seg['pre'] + chars[start][field]
         start += len_b
     return True
+
+
+PH_OPEN_BRACKETS = '（〔「『'
 
 
 def apply_txt2missingchars(db, page, index_id='fz_yinshi_match', field='cmp_txt'):

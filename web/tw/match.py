@@ -452,6 +452,53 @@ def batch_apply_match_txt(source='PH'):
                 print(f"Error reading font file: {e}")
 
 
+def batch_apply_PH_match_txt(source='PH', db_name='tw-prod-readonly', flag3=None, commit=False, names=None):
+    """ 用apply_PH_txt2char重新适配PH页的cmp_txt。只有cmp_txt有变化的页才写库，并打上flag3(默认今天YYYYMMDD001)，
+        便于在平台按flag3筛出这些页人工检查。每个变化的字框写一行到log/<source>_apply_changed-<时间>.csv。
+        commit为False时只出csv不写库；写库需把db_name换成有写权限的库
+        python web/tw/match.py --func=batch_apply_PH_match_txt [--names='["PH_6_411"]'] [--commit=True] [--db_name=...]
+    """
+    hlp.set_logging('batch_apply_PH_match_txt')
+    flag3 = int(flag3 or datetime.now().strftime('%Y%m%d') + '001')
+    db_work = hlp.get_db(db_name)
+    names = names or db_work.page.distinct('name', {'name': {'$regex': f'^{source}_'}})
+    names = sorted(names, key=lambda x: [int(y) for y in x.split('_') if y.isdigit()])
+    now = datetime.now().strftime('%Y%m%d-%H%M%S')
+    out_path = path.join(hlp.BASE_DIR, 'log', f'{source.lower()}_apply_changed-{now}.csv')
+    n_changed = n_failed = 0
+    with open(out_path, 'w', encoding='utf-8', newline='') as fw:
+        writer = csv.writer(fw)
+        writer.writerow(['page_name', 'cid', 'char_id', 'ocr_txt', 'txt', 'old_cmp_txt', 'new_cmp_txt', 'old_flag3', 'link'])
+        for k in range(0, len(names), 10):
+            pages = list(db_work.page.find({'name': {'$in': names[k:k + 10]}}))
+            for page in pages:
+                base_txt = get_base_txt(db_work, page).replace('\n', '')
+                match_txt = hlp.prop(page, 'match.match_txt')
+                if not base_txt or not match_txt:
+                    continue
+                old = [ch.get('cmp_txt') for ch in page.get('chars', [])]
+                for ch in page.get('chars', []):
+                    ch.pop('cmp_txt', 0)
+                if not apply_PH_txt2char(page, base_txt, match_txt, 'cmp_txt', False):
+                    n_failed += 1
+                    logging.info('[e1]%s failed' % page['name'])
+                    continue
+                diffs = [(ch, o) for ch, o in zip(page['chars'], old) if ch.get('cmp_txt') != o]
+                if not diffs:
+                    continue
+                n_changed += 1
+                for ch, o in diffs:
+                    writer.writerow([page['name'], ch.get('cid', ''), ch.get('char_id', ''), ch.get('ocr_txt', ''), ch.get('txt', ''),
+                                     o if o is not None else '', ch.get('cmp_txt', ''), page.get('flag3', ''),
+                                     f'https://work.tripitakas.net/page/{page["name"]}?cid={ch.get("cid", "")}'])
+                logging.info('%s, %s boxes changed' % (page['name'], len(diffs)))
+                if commit:
+                    db_work.page.update_one({'name': page['name']}, {'$set': {'chars': page['chars'], 'flag3': flag3}})
+            print('%s/%s pages, %s changed, %s failed' % (min(k + 10, len(names)), len(names), n_changed, n_failed))
+    logging.info('done: %s pages changed (flag3=%s, commit=%s), %s failed, csv: %s' % (n_changed, flag3, commit, n_failed, out_path))
+    return out_path
+
+
 def batch_check_PH_match_txt(source='PH', out_path=None):
     """ 检查PH页字框中疑似错位的cmp_txt，并写入csv日志"""
 
